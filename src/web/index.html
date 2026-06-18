@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeviceHub Web</title>
+<style>
+html, body { margin: 0; height: 100%; background: #101316; color: #eef2f5; font: 14px system-ui, sans-serif; }
+body { display: grid; grid-template-columns: minmax(0, 1fr) 220px; }
+main { display: grid; place-items: center; min-height: 100vh; overflow: hidden; }
+canvas { max-width: 100%; max-height: 100vh; background: #050607; touch-action: none; }
+aside { border-left: 1px solid #29313a; padding: 14px; background: #171c21; display: flex; flex-direction: column; gap: 10px; }
+button, input { font: inherit; border: 1px solid #3a4652; background: #222a31; color: #eef2f5; padding: 8px; border-radius: 6px; }
+button { cursor: pointer; }
+button:hover { background: #2b3540; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.status { color: #9fb0bf; min-height: 36px; }
+@media (max-width: 760px) { body { grid-template-columns: minmax(0, 1fr) minmax(160px, 36vw); } aside { border-left: 1px solid #29313a; border-top: 0; } }
+</style>
+</head>
+<body>
+<main><canvas id="screen"></canvas></main>
+<aside>
+  <div class="status" id="status">starting...</div>
+  <button data-button="home">Home</button>
+  <button data-button="lock">Lock</button>
+  <div class="row"><button data-button="volume-down">Vol -</button><button data-button="volume-up">Vol +</button></div>
+  <div class="row"><button data-rotate="left">Rotate Left</button><button data-rotate="right">Rotate Right</button></div>
+  <input id="text" placeholder="Type text and press Enter">
+  <button id="keyframe">Request Keyframe</button>
+</aside>
+<script>
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+let decoder, configured = false, pending = [], drawing = false, meta = { turns: 0, display_width: null, display_height: null };
+let pointerDown = false;
+let activePointerId = null;
+let frameCount = 0;
+
+function setStatus(text) { statusEl.textContent = text; }
+async function post(body) {
+  await fetch('/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+}
+async function refreshMeta() {
+  try { meta = await (await fetch('/meta')).json(); } catch {}
+}
+setInterval(refreshMeta, 1000);
+refreshMeta();
+
+async function configureDecoder(width, height) {
+  if (configured) return;
+  if (!width || !height) {
+    setStatus('waiting for stream dimensions...');
+    return;
+  }
+  const config = { codec: 'hev1.1.6.L93.B0', codedWidth: width, codedHeight: height, hardwareAcceleration: 'prefer-hardware' };
+  if (!('VideoDecoder' in window)) throw new Error('WebCodecs VideoDecoder is unavailable');
+  const support = await VideoDecoder.isConfigSupported(config);
+  if (!support.supported) throw new Error('HEVC WebCodecs config is not supported');
+  decoder = new VideoDecoder({
+    output: frame => {
+      const w = meta.display_width || frame.codedWidth;
+      const h = meta.display_height || frame.codedHeight;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      frame.close();
+      frameCount++;
+      const stream = meta.stream_width && meta.stream_height ? ` stream ${meta.stream_width}x${meta.stream_height}` : '';
+      // setStatus(`streaming ${canvas.width}x${canvas.height}${stream}, frames ${frameCount}`);
+    },
+    error: e => setStatus(`decoder error: ${e.message}`)
+  });
+  decoder.configure(support.config);
+  configured = true;
+}
+
+async function onChunk(buf) {
+  const view = new DataView(buf);
+  const timestamp = Number(view.getBigUint64(0));
+  const key = view.getUint8(8) === 1;
+  const width = view.getUint16(10);
+  const height = view.getUint16(12);
+  if (width && height) {
+    meta.stream_width = width;
+    meta.stream_height = height;
+    meta.display_width = meta.display_width || width;
+    meta.display_height = meta.display_height || height;
+  }
+  await configureDecoder(width, height);
+  if (!configured) return;
+  const data = new Uint8Array(buf, 16);
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data }));
+}
+
+function connect() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/stream`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => setStatus('waiting for video...');
+  ws.onmessage = ev => onChunk(ev.data).catch(e => setStatus(e.message));
+  ws.onclose = () => { setStatus('stream disconnected, retrying...'); setTimeout(connect, 1000); };
+  ws.onerror = () => ws.close();
+}
+connect();
+
+function canvasPointer(ev) {
+  const r = canvas.getBoundingClientRect();
+  const cssX = ev.clientX - r.left;
+  const cssY = ev.clientY - r.top;
+  const inside = cssX >= 0 && cssX <= r.width && cssY >= 0 && cssY <= r.height;
+  const clampedX = Math.min(Math.max(cssX, 0), r.width);
+  const clampedY = Math.min(Math.max(cssY, 0), r.height);
+  return {
+    inside,
+    point: {
+      x: clampedX * canvas.width / r.width,
+      y: clampedY * canvas.height / r.height,
+      width: canvas.width,
+      height: canvas.height
+    }
+  };
+}
+function endTouch(ev) {
+  if (!pointerDown || (ev && activePointerId !== null && ev.pointerId !== activePointerId)) return;
+  const point = ev ? canvasPointer(ev).point : { x: 0, y: 0, width: canvas.width, height: canvas.height };
+  if (ev && canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
+  pointerDown = false;
+  activePointerId = null;
+  post({ type: 'touch-up', ...point });
+}
+canvas.addEventListener('pointerdown', ev => {
+  if (ev.button !== 0) return;
+  pointerDown = true;
+  activePointerId = ev.pointerId;
+  canvas.setPointerCapture(ev.pointerId);
+  post({ type: 'touch-down', ...canvasPointer(ev).point });
+});
+canvas.addEventListener('pointermove', ev => {
+  if (!pointerDown || ev.pointerId !== activePointerId) return;
+  const current = canvasPointer(ev);
+  if (!current.inside) {
+    endTouch(ev);
+    return;
+  }
+  post({ type: 'touch-move', ...current.point });
+});
+canvas.addEventListener('pointerup', endTouch);
+canvas.addEventListener('pointercancel', endTouch);
+canvas.addEventListener('lostpointercapture', endTouch);
+canvas.addEventListener('contextmenu', ev => {
+  ev.preventDefault();
+  post({ type: 'button', name: 'home' });
+});
+window.addEventListener('blur', () => endTouch());
+document.querySelectorAll('[data-button]').forEach(b => b.onclick = () => post({ type: 'button', name: b.dataset.button }));
+document.querySelectorAll('[data-rotate]').forEach(b => b.onclick = () => post({ type: 'rotate', direction: b.dataset.rotate }));
+document.getElementById('keyframe').onclick = () => post({ type: 'keyframe' });
+document.getElementById('text').addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') {
+    post({ type: 'text', text: ev.target.value });
+    ev.target.value = '';
+  }
+});
+document.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'INPUT') return;
+  const key = ({Enter:'enter', Escape:'escape', Backspace:'backspace', Tab:'tab', Delete:'delete', ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right', ' ':'space'})[ev.key] || (/^[0-9a-z]$/i.test(ev.key) ? ev.key.toLowerCase() : null);
+  if (key) {
+    post({ type: 'key', key, cmd: ev.metaKey, ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey });
+    ev.preventDefault();
+  }
+});
+</script>
+</body>
+</html>

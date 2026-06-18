@@ -42,7 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rmcp = { version = "1.7", features = ["transport-streamable-http-server"] }
 # The HTTP server the streamable-HTTP MCP transport mounts into (rmcp targets
 # axum 0.8).
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 # Encode screenshot PNGs as base64 for MCP image content, and build the
 # device-list / status tool payloads.
 base64 = "0.22"

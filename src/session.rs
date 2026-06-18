@@ -571,7 +571,7 @@ pub async fn run(
 }
 
 /// Dispatch input until the UI shuts us down or the channel closes.
-async fn input_loop(
+pub async fn input_loop(
     touch: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>,
     indigo: &mut IndigoHidClient<Box<dyn ReadWrite>>,
     orientation: &mut Option<OrientationServiceClient<Box<dyn ReadWrite>>>,
@@ -883,7 +883,7 @@ async fn reconnect_pasteboard(
 }
 
 /// Dispatch one [`InputCmd`] to the appropriate HID surface.
-async fn dispatch(
+pub async fn dispatch(
     touch: &mut UniversalHidServiceClient<Box<dyn ReadWrite>>,
     indigo: &mut IndigoHidClient<Box<dyn ReadWrite>>,
     orientation: &mut Option<OrientationServiceClient<Box<dyn ReadWrite>>>,

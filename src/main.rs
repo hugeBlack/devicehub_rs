@@ -4,6 +4,7 @@ mod mcp;
 mod protocol;
 mod session;
 mod vnc;
+mod web;
 
 use eframe::egui;
 
@@ -27,6 +28,9 @@ struct Cli {
     /// Whether to run the MCP server, and where to bind it.
     mcp_enabled: bool,
     mcp_addr: Option<String>,
+    /// Browser frontend that bypasses ffmpeg and streams HEVC to WebCodecs.
+    web_enabled: bool,
+    web_addr: Option<String>,
 }
 
 const HELP: &str = "\
@@ -47,6 +51,8 @@ OPTIONS:
     --vnc-password <PW>   VNC password. Empty means no auth (trusted nets only).
     --mcp [ADDR]          Enable the MCP server (default bind 127.0.0.1:8009).
     --no-mcp              Disable the MCP server.
+    --web [ADDR]          Run the browser frontend only, streaming HEVC directly
+                          to WebCodecs (default bind 127.0.0.1:8010).
     -h, --help            Print this help.
 
 Binding to 0.0.0.0 exposes the device beyond loopback. The VNC password is the
@@ -71,7 +77,10 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    if cli.headless {
+    if cli.web_enabled {
+        run_web(cli);
+        Ok(())
+    } else if cli.headless {
         run_headless(cli);
         Ok(())
     } else {
@@ -89,6 +98,8 @@ fn parse_args() -> Result<Cli, String> {
     let mut vnc_password = String::new();
     let mut mcp_flag: Option<bool> = None;
     let mut mcp_addr = None;
+    let mut web_enabled = false;
+    let mut web_addr = None;
 
     // A value follows the flag only when the next arg isn't itself a flag.
     fn take_value(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> Option<String> {
@@ -125,6 +136,10 @@ fn parse_args() -> Result<Cli, String> {
                 }
             }
             "--no-mcp" => mcp_flag = Some(false),
+            "--web" => {
+                web_enabled = true;
+                web_addr = take_value(&mut args);
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
             }
@@ -150,7 +165,28 @@ fn parse_args() -> Result<Cli, String> {
         vnc_password,
         mcp_enabled,
         mcp_addr,
+        web_enabled,
+        web_addr,
     })
+}
+
+/// Web entry point: no eframe and no ffmpeg. The browser receives depacketized
+/// HEVC and decodes it through WebCodecs.
+fn run_web(cli: Cli) {
+    tracing::info!("starting web frontend");
+    std::thread::Builder::new()
+        .name("devicehub-web".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(web::run(cli.udid, cli.web_addr));
+        })
+        .expect("spawn web thread")
+        .join()
+        .ok();
 }
 
 /// All the shared state the device session, VNC server and MCP server read and
@@ -229,7 +265,9 @@ fn spawn_workers(
 /// Headless entry point: no eframe, no window. Bring up the workers with the
 /// CLI-configured VNC/MCP servers and block until the session thread exits.
 fn run_headless(cli: Cli) {
-    if cli.mcp_enabled && let Some(addr) = &cli.mcp_addr {
+    if cli.mcp_enabled
+        && let Some(addr) = &cli.mcp_addr
+    {
         // `mcp::serve` reads its bind address from this env var.
         unsafe { std::env::set_var("DEVICEHUB_MCP_ADDR", addr) };
     }
