@@ -284,10 +284,11 @@ fn to_input_cmd(req: ControlRequest, turns: u8) -> Result<ControlAction, String>
             ctrl,
             alt,
         } => {
-            let usage = key_usage(&key).ok_or_else(|| format!("unknown key: {key}"))?;
+            let (usage, needs_shift) =
+                key_usage(&key).ok_or_else(|| format!("unknown key: {key}"))?;
             let mods = KeyMods {
                 cmd: cmd.unwrap_or(false),
-                shift: shift.unwrap_or(false),
+                shift: shift.unwrap_or(false) || needs_shift,
                 ctrl: ctrl.unwrap_or(false),
                 alt: alt.unwrap_or(false),
             };
@@ -1310,8 +1311,11 @@ async fn connect_provider(udid: Option<String>) -> Result<Box<dyn IdeviceProvide
     Ok(Box::new(dev.to_provider(addr, "devicehub_rs_web")))
 }
 
-fn key_usage(name: &str) -> Option<u64> {
-    Some(match name.to_ascii_lowercase().as_str() {
+fn key_usage(name: &str) -> Option<(u64, bool)> {
+    if name.chars().count() == 1 {
+        return ascii_to_usage(name.chars().next()?);
+    }
+    Some((match name.to_ascii_lowercase().as_str() {
         "enter" | "return" => 0x28,
         "escape" | "esc" => 0x29,
         "backspace" => 0x2a,
@@ -1325,43 +1329,52 @@ fn key_usage(name: &str) -> Option<u64> {
         "end" => 0x4d,
         "pageup" => 0x4b,
         "pagedown" => 0x4e,
-        "space" => 0x2c,
-        "a" => 0x04,
-        "b" => 0x05,
-        "c" => 0x06,
-        "d" => 0x07,
-        "e" => 0x08,
-        "f" => 0x09,
-        "g" => 0x0a,
-        "h" => 0x0b,
-        "i" => 0x0c,
-        "j" => 0x0d,
-        "k" => 0x0e,
-        "l" => 0x0f,
-        "m" => 0x10,
-        "n" => 0x11,
-        "o" => 0x12,
-        "p" => 0x13,
-        "q" => 0x14,
-        "r" => 0x15,
-        "s" => 0x16,
-        "t" => 0x17,
-        "u" => 0x18,
-        "v" => 0x19,
-        "w" => 0x1a,
-        "x" => 0x1b,
-        "y" => 0x1c,
-        "z" => 0x1d,
-        "0" => 0x27,
-        "1" => 0x1E,
-        "2" => 0x1F,
-        "3" => 0x20,
-        "4" => 0x21,
-        "5" => 0x22,
-        "6" => 0x23,
-        "7" => 0x24,
-        "8" => 0x25,
-        "9" => 0x26,
+        "space" => return ascii_to_usage(' '),
+        _ => return None,
+    }, false))
+}
+
+fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
+    Some(match c {
+        'a'..='z' => (0x04 + (c as u64 - 'a' as u64), false),
+        'A'..='Z' => (0x04 + (c as u64 - 'A' as u64), true),
+        '1'..='9' => (0x1e + (c as u64 - '1' as u64), false),
+        '0' => (0x27, false),
+        '\n' => (0x28, false),
+        '\t' => (0x2b, false),
+        ' ' => (0x2c, false),
+        '!' => (0x1e, true),
+        '@' => (0x1f, true),
+        '#' => (0x20, true),
+        '$' => (0x21, true),
+        '%' => (0x22, true),
+        '^' => (0x23, true),
+        '&' => (0x24, true),
+        '*' => (0x25, true),
+        '(' => (0x26, true),
+        ')' => (0x27, true),
+        '-' => (0x2d, false),
+        '_' => (0x2d, true),
+        '=' => (0x2e, false),
+        '+' => (0x2e, true),
+        '[' => (0x2f, false),
+        '{' => (0x2f, true),
+        ']' => (0x30, false),
+        '}' => (0x30, true),
+        '\\' => (0x31, false),
+        '|' => (0x31, true),
+        ';' => (0x33, false),
+        ':' => (0x33, true),
+        '\'' => (0x34, false),
+        '"' => (0x34, true),
+        '`' => (0x35, false),
+        '~' => (0x35, true),
+        ',' => (0x36, false),
+        '<' => (0x36, true),
+        '.' => (0x37, false),
+        '>' => (0x37, true),
+        '/' => (0x38, false),
+        '?' => (0x38, true),
         _ => return None,
     })
 }

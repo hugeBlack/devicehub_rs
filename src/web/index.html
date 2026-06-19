@@ -33,7 +33,7 @@ button:hover { background: #2b3540; }
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
-let decoder, configured = false, pending = [], drawing = false, meta = { turns: 0, display_width: null, display_height: null };
+let decoder, configured = false, pending = [], drawing = false;
 let pointerDown = false;
 let activePointerId = null;
 let frameCount = 0;
@@ -42,11 +42,6 @@ function setStatus(text) { statusEl.textContent = text; }
 async function post(body) {
   await fetch('/control', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 }
-async function refreshMeta() {
-  try { meta = await (await fetch('/meta')).json(); } catch {}
-}
-setInterval(refreshMeta, 1000);
-refreshMeta();
 
 async function configureDecoder(width, height) {
   if (configured) return;
@@ -60,8 +55,8 @@ async function configureDecoder(width, height) {
   if (!support.supported) throw new Error('HEVC WebCodecs config is not supported');
   decoder = new VideoDecoder({
     output: frame => {
-      const w = meta.display_width || frame.codedWidth;
-      const h = meta.display_height || frame.codedHeight;
+      const w = frame.codedWidth;
+      const h =  frame.codedHeight;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -69,7 +64,6 @@ async function configureDecoder(width, height) {
       ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
       frame.close();
       frameCount++;
-      const stream = meta.stream_width && meta.stream_height ? ` stream ${meta.stream_width}x${meta.stream_height}` : '';
       // setStatus(`streaming ${canvas.width}x${canvas.height}${stream}, frames ${frameCount}`);
     },
     error: e => setStatus(`decoder error: ${e.message}`)
@@ -84,12 +78,7 @@ async function onChunk(buf) {
   const key = view.getUint8(8) === 1;
   const width = view.getUint16(10);
   const height = view.getUint16(12);
-  if (width && height) {
-    meta.stream_width = width;
-    meta.stream_height = height;
-    meta.display_width = meta.display_width || width;
-    meta.display_height = meta.display_height || height;
-  }
+
   await configureDecoder(width, height);
   if (!configured) return;
   const data = new Uint8Array(buf, 16);
@@ -124,7 +113,7 @@ function canvasPointer(ev) {
   };
 }
 function endTouch(ev) {
-  if (!pointerDown || (ev && activePointerId !== null && ev.pointerId !== activePointerId)) return;
+  // if (!pointerDown || (ev && activePointerId !== null && ev.pointerId !== activePointerId)) return;
   const point = ev ? canvasPointer(ev).point : { x: 0, y: 0, width: canvas.width, height: canvas.height };
   if (ev && canvas.hasPointerCapture(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
   pointerDown = false;
@@ -140,11 +129,8 @@ canvas.addEventListener('pointerdown', ev => {
 });
 canvas.addEventListener('pointermove', ev => {
   if (!pointerDown || ev.pointerId !== activePointerId) return;
+  console.log("pointermove")
   const current = canvasPointer(ev);
-  if (!current.inside) {
-    endTouch(ev);
-    return;
-  }
   post({ type: 'touch-move', ...current.point });
 });
 canvas.addEventListener('pointerup', endTouch);
@@ -166,7 +152,7 @@ document.getElementById('text').addEventListener('keydown', ev => {
 });
 document.addEventListener('keydown', ev => {
   if (ev.target.tagName === 'INPUT') return;
-  const key = ({Enter:'enter', Escape:'escape', Backspace:'backspace', Tab:'tab', Delete:'delete', ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right', ' ':'space'})[ev.key] || (/^[0-9a-z]$/i.test(ev.key) ? ev.key.toLowerCase() : null);
+  const key = ({Enter:'enter', Escape:'escape', Backspace:'backspace', Tab:'tab', Delete:'delete', ArrowUp:'up', ArrowDown:'down', ArrowLeft:'left', ArrowRight:'right'})[ev.key] || (ev.key.length === 1 ? ev.key : null);
   if (key) {
     post({ type: 'key', key, cmd: ev.metaKey, ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey });
     ev.preventDefault();
