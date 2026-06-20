@@ -9,7 +9,7 @@
           --fg: #eef2f5; --muted: #9fb0bf; --accent: #1e88e5; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
                font: 14px system-ui, sans-serif; overflow: hidden; }
-  /* Top region = phone + control column; bottom region = text input. */
+  /* Top region = phone + control column; bottom region = text input + status. */
   #app { display: flex; flex-direction: column; height: 100vh; }
   #top { flex: 1 1 auto; display: flex; min-height: 0; }
   /* Canvas area: fills leftover width, centers the (possibly rotated) canvas. */
@@ -19,22 +19,25 @@
                 position: relative; }
   canvas { display: block; background: #050607; transform-origin: center center;
            touch-action: none; }
-  /* Control column: a single vertical stack of buttons. */
-  #side { flex: 0 0 128px; border-left: 1px solid var(--line); background: var(--panel);
-          padding: 10px; display: flex; flex-direction: column; gap: 8px;
-          overflow-y: auto; }
-  #side .status { color: var(--muted); min-height: 32px; font-size: 12px; }
-  #side .label { color: var(--muted); font-size: 11px; text-transform: uppercase;
-                 letter-spacing: .04em; margin-top: 6px; }
-  button, input { font: inherit; border: 1px solid var(--line2); background: #222a31;
-                  color: var(--fg); padding: 8px; border-radius: 6px; }
-  button { cursor: pointer; width: 100%; }
-  button:hover { background: #2b3540; }
-  button.danger:hover { background: #3a2326; }
-  #bottom { flex: 0 0 auto; display: flex; gap: 8px; padding: 10px;
-            border-top: 1px solid var(--line); background: var(--panel); }
-  #text { flex: 1 1 auto; }
+  /* Control column: narrow, emoji-only buttons in a single vertical stack. */
+  #side { flex: 0 0 56px; border-left: 1px solid var(--line); background: var(--panel);
+          padding: 8px 6px; display: flex; flex-direction: column; gap: 6px;
+          overflow-y: auto; align-items: stretch; }
+  #side button { font-size: 20px; line-height: 1; padding: 6px 0; width: 100%;
+                 border: 1px solid var(--line2); background: #222a31; color: var(--fg);
+                 border-radius: 6px; cursor: pointer; }
+  #side button:hover { background: #2b3540; }
+  #side .sep { height: 1px; background: var(--line); margin: 4px 0; }
+  /* Bottom: text input row, then a one-line status/error under it. */
+  #bottom { flex: 0 0 auto; padding: 8px 10px; border-top: 1px solid var(--line);
+            background: var(--panel); }
+  #bottom .row { display: flex; gap: 8px; }
+  #text { flex: 1 1 auto; font: inherit; border: 1px solid var(--line2);
+          background: #222a31; color: var(--fg); padding: 8px; border-radius: 6px; }
   #bottom .hint { color: var(--muted); align-self: center; font-size: 12px; white-space: nowrap; }
+  #status { color: var(--muted); font-size: 12px; min-height: 16px; margin-top: 6px;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.err { color: #ff8a80; }
 </style>
 </head>
 <body>
@@ -44,23 +47,23 @@
       <div id="rotate-box"><canvas id="screen"></canvas></div>
     </div>
     <div id="side">
-      <div class="status" id="status">starting…</div>
-      <button data-button="home">Home</button>
-      <button data-button="lock">Lock</button>
-      <button data-button="volume-down">Vol −</button>
-      <button data-button="volume-up">Vol +</button>
-      <div class="label">Rotate device</div>
-      <button data-rotate="left">Rot ◀</button>
-      <button data-rotate="right">Rot ▶</button>
-      <div class="label">Rotate display</div>
-      <button id="disp-left">Disp ◀</button>
-      <button id="disp-right">Disp ▶</button>
-      <button id="keyframe">Keyframe</button>
+      <button data-button="home" title="Home">⌂</button>
+      <button data-button="lock" title="Lock">⏻</button>
+      <button data-button="volume-down" title="Volume −">🔉</button>
+      <button data-button="volume-up" title="Volume +">🔊</button>
+      <div class="sep"></div>
+      <button data-rotate="left" title="Rotate device left">⟲</button>
+      <button data-rotate="right" title="Rotate device right">⟳</button>
+      <div class="sep"></div>
+      <button id="keyframe" title="Request keyframe">🔑</button>
     </div>
   </div>
   <div id="bottom">
-    <input id="text" placeholder="Type text and press Enter to send to device">
-    <span class="hint">⏎ send</span>
+    <div class="row">
+      <input id="text" placeholder="Type text and press Enter to send to device">
+      <span class="hint">⏎ send</span>
+    </div>
+    <div id="status">starting…</div>
   </div>
 </div>
 <script>
@@ -75,15 +78,20 @@ const statusEl = document.getElementById('status');
 const rotateBox = document.getElementById('rotate-box');
 const stage = document.getElementById('stage');
 
-let decoder, configured = false;
+let decoder, configured = false, cfgW = 0, cfgH = 0;
 let pointerDown = false, activePointerId = null;
 let displayTurns = 0;          // client-only CSS rotation (0..3 quarter-turns CW)
 let fitScale = 1;              // px-per-canvas-px chosen by auto-fit
 let autoFitDone = false;       // set once the window has been snapped to the picture
 let autoFitInFlight = false;   // re-entrancy guard for autoFitWindow
-const SIDE_W = 128, BOTTOM_H = 52; // approx chrome sizes; refined from layout below
+const SIDE_W = 56;             // sidebar width (emoji buttons)
+let BOTTOM_H = 70;             // input row + status line; refined at runtime from #bottom
 
-function setStatus(t) { statusEl.textContent = t; }
+// status / error line under the input box ----------------------------------
+function setStatus(t, err) {
+  statusEl.textContent = t;
+  statusEl.classList.toggle('err', !!err);
+}
 
 async function post(body) {
   if (!invoke) { setStatus('Tauri IPC unavailable'); return; }
@@ -92,30 +100,37 @@ async function post(body) {
 }
 
 // --- Decoder + video stream -------------------------------------------------
+// The device's HEVC stream re-orients when the device rotates: the SPS width and
+// height swap, and the per-frame WS header carries the new dimensions. We must
+// RECONFIGURE the VideoDecoder for the new size, or it keeps decoding into the
+// old portrait frame and the picture stretches.
 async function configureDecoder(width, height) {
-  if (configured) return;
   if (!width || !height) { setStatus('waiting for stream dimensions…'); return; }
+  if (configured && width === cfgW && height === cfgH) return; // unchanged
   const config = { codec: 'hev1.1.6.L93.B0', codedWidth: width, codedHeight: height,
                    hardwareAcceleration: 'prefer-hardware' };
   if (!('VideoDecoder' in window)) throw new Error('WebCodecs VideoDecoder unavailable');
   const support = await VideoDecoder.isConfigSupported(config);
   if (!support.supported) throw new Error('HEVC WebCodecs config not supported');
-  decoder = new VideoDecoder({
-    output: frame => {
-      const w = frame.codedWidth, h = frame.codedHeight;
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w; canvas.height = h;
-        // First time we know the real picture size: snap the window to it once.
-        // Subsequent frames only re-fit the canvas to the (already-sized) window.
-        if (!autoFitDone) { autoFitDone = true; autoFitWindow(); }
-        else fit();
-      }
-      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-      frame.close();
-    },
-    error: e => setStatus('decoder error: ' + e.message),
-  });
+  if (!decoder) {
+    decoder = new VideoDecoder({
+      output: frame => {
+        const w = frame.codedWidth, h = frame.codedHeight;
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w; canvas.height = h;
+          // First time we know the real picture size: snap the window to it once.
+          // Subsequent size changes (device rotation) just re-fit.
+          if (!autoFitDone) { autoFitDone = true; autoFitWindow(); }
+          else fit();
+        }
+        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        frame.close();
+      },
+      error: e => setStatus('decoder error: ' + e.message),
+    });
+  }
   decoder.configure(support.config);
+  cfgW = width; cfgH = height;
   configured = true;
 }
 
@@ -150,6 +165,23 @@ async function connectStream() {
 }
 connectStream();
 
+// --- Device → host clipboard -----------------------------------------------
+// The Rust session emits `device-clipboard` whenever the device's pasteboard
+// gains new text. We write it to the host clipboard here, from the WebView,
+// because writing the Windows clipboard from the background session thread
+// (arboard) is unreliable while the window owns it.
+const tauriEvent = window.__TAURI__?.event;
+if (tauriEvent?.listen) {
+  tauriEvent.listen('device-clipboard', ev => {
+    const text = typeof ev.payload === 'string' ? ev.payload : ev.payload?.text;
+    if (!text) return;
+    navigator.clipboard?.writeText(text).then(
+      () => setStatus(`synced from device: ${text.length} chars`),
+      err => setStatus(`clipboard write failed: ${err}`, true),
+    );
+  }).catch(() => { /* event plugin unavailable; arboard fallback still runs */ });
+}
+
 // --- Layout ---------------------------------------------------------------
 // Two separate concerns, kept apart to avoid a resize feedback loop:
 //  * fit()           — scale the canvas/box to fill the CURRENT window. Cheap,
@@ -157,10 +189,13 @@ connectStream();
 //  * autoFitWindow() — set the WINDOW size to the picture + chrome. Called only
 //                      once when the picture size is first known, and again when
 //                      the display rotation changes. Guarded against re-entry.
-function applyLayout() {
-  // Display rotation changed: re-fit the canvas, then re-snap the window once.
-  fit();
-  autoFitWindow();
+
+// Measure the real chrome (sidebar width + bottom bar height) from the DOM, so
+// auto-fit accounts for the status line under the input. SIDE_W is fixed at 56;
+// BOTTOM_H varies with the status line height.
+const bottomEl = document.getElementById('bottom');
+function measureChrome() {
+  if (bottomEl) BOTTOM_H = Math.ceil(bottomEl.getBoundingClientRect().height);
 }
 
 function fit() {
@@ -185,6 +220,7 @@ function fit() {
 async function autoFitWindow() {
   if (autoFitInFlight || !win?.setSize) return;
   if (!canvas.width || !canvas.height) return;
+  measureChrome();
   autoFitInFlight = true;
   try {
     const rotated = displayTurns % 2 === 1;
@@ -275,13 +311,12 @@ document.querySelectorAll('[data-rotate]').forEach(b =>
   b.onclick = () => post({ type: 'rotate', direction: b.dataset.rotate }));
 document.getElementById('keyframe').onclick = () => post({ type: 'keyframe' });
 
-// Display-rotate: client-only, no command to the device.
-function rotateDisplay(delta) {
-  displayTurns = (displayTurns + delta + 4) % 4;
-  applyLayout();
-}
-document.getElementById('disp-left').onclick  = () => rotateDisplay(-1);
-document.getElementById('disp-right').onclick = () => rotateDisplay(+1);
+
+setTimeout(() => {
+    post({ type: 'keyframe' });
+    console.log("key frame requested")
+}, 2000)
+
 
 // --- Text input + global keyboard ------------------------------------------
 const textEl = document.getElementById('text');
