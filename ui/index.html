@@ -79,6 +79,8 @@ let decoder, configured = false;
 let pointerDown = false, activePointerId = null;
 let displayTurns = 0;          // client-only CSS rotation (0..3 quarter-turns CW)
 let fitScale = 1;              // px-per-canvas-px chosen by auto-fit
+let autoFitDone = false;       // set once the window has been snapped to the picture
+let autoFitInFlight = false;   // re-entrancy guard for autoFitWindow
 const SIDE_W = 128, BOTTOM_H = 52; // approx chrome sizes; refined from layout below
 
 function setStatus(t) { statusEl.textContent = t; }
@@ -103,7 +105,10 @@ async function configureDecoder(width, height) {
       const w = frame.codedWidth, h = frame.codedHeight;
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w; canvas.height = h;
-        applyLayout();
+        // First time we know the real picture size: snap the window to it once.
+        // Subsequent frames only re-fit the canvas to the (already-sized) window.
+        if (!autoFitDone) { autoFitDone = true; autoFitWindow(); }
+        else fit();
       }
       ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
       frame.close();
@@ -145,19 +150,17 @@ async function connectStream() {
 }
 connectStream();
 
-// --- Layout: size the rotated canvas box to fill the stage, then auto-fit ---
+// --- Layout ---------------------------------------------------------------
+// Two separate concerns, kept apart to avoid a resize feedback loop:
+//  * fit()           — scale the canvas/box to fill the CURRENT window. Cheap,
+//                      idempotent, safe to call every frame / on every resize.
+//  * autoFitWindow() — set the WINDOW size to the picture + chrome. Called only
+//                      once when the picture size is first known, and again when
+//                      the display rotation changes. Guarded against re-entry.
 function applyLayout() {
-  const cw = canvas.width, ch = canvas.height;
-  if (!cw || !ch) return;
-  const deg = displayTurns * 90;
-  const rotated = displayTurns % 2 === 1;          // w/h swap vs the canvas
-  // The box the rotated canvas occupies in CSS pixels:
-  const boxW = rotated ? ch : cw, boxH = rotated ? cw : ch;
-  rotateBox.style.width = boxW + 'px';
-  rotateBox.style.height = boxH + 'px';
-  canvas.style.transform = `rotate(${deg}deg)`;
-  // Scale so the box fits the stage while keeping aspect; cap to screen.
+  // Display rotation changed: re-fit the canvas, then re-snap the window once.
   fit();
+  autoFitWindow();
 }
 
 function fit() {
@@ -170,44 +173,51 @@ function fit() {
   const scale = Math.min(sw / boxW, sh / boxH);
   rotateBox.style.width = (boxW * scale) + 'px';
   rotateBox.style.height = (boxH * scale) + 'px';
-  // The canvas itself keeps codedWidth/Height; we scale via CSS to the box, and
-  // the rotation happens around its center so it lands inside the box.
+  canvas.style.transform = `rotate(${displayTurns * 90}deg)`;
+  // The canvas keeps codedWidth/Height; CSS-scaled to the box. Rotation is around
+  // the center, so the rotated canvas lands inside the box.
   canvas.style.width = (rotated ? ch : cw) * scale + 'px';
   canvas.style.height = (rotated ? cw : ch) * scale + 'px';
   fitScale = scale;
-  autoFitWindow();
 }
 
-// --- Window auto-fit: phone + control column fills the window ---------------
+// --- Window auto-fit: phone + control column fills the window -------------
 async function autoFitWindow() {
-  if (!win?.setSize) return;
-  const rotated = displayTurns % 2 === 1;
-  const cw = canvas.width, ch = canvas.height;
-  if (!cw || !ch) return;
-  // Pick a scale that keeps the window on-screen. Use the stage's current scale
-  // as a hint, but cap by the monitor work area.
-  let scale = Math.max(1, Math.round(fitScale * devicePixelRatio || 1));
-  scale = Math.min(scale, 3);
-  const phoneW = (rotated ? ch : cw) * scale / devicePixelRatio;
-  const phoneH = (rotated ? cw : ch) * scale / devicePixelRatio;
-  const w = Math.round(phoneW + SIDE_W);
-  const h = Math.round(phoneH + BOTTOM_H);
+  if (autoFitInFlight || !win?.setSize) return;
+  if (!canvas.width || !canvas.height) return;
+  autoFitInFlight = true;
   try {
-    const mon = await win.getCurrentMonitor?.() ?? null;
-    const availW = mon?.size?.width ? mon.size.width / (mon.scaleFactor||1) : window.screen.availWidth;
-    const availH = mon?.size?.height ? mon.size.height / (mon.scaleFactor||1) : window.screen.availHeight;
-    if (w > availW || h > availH) {
-      const s = Math.min((availW - SIDE_W) / phoneW, (availH - BOTTOM_H) / phoneH, scale);
-      scale = Math.max(1, Math.floor(s));
-      return autoFitWindowScale(scale);
+    const rotated = displayTurns % 2 === 1;
+    const cw = canvas.width, ch = canvas.height;
+    // Logical (CSS-px) size of the phone picture at 1:1 device pixels.
+    let scale = Math.max(1, Math.min(3, Math.round(devicePixelRatio || 1)));
+    let phoneW = (rotated ? ch : cw) * scale / (devicePixelRatio || 1);
+    let phoneH = (rotated ? cw : ch) * scale / (devicePixelRatio || 1);
+    let w = Math.round(phoneW + SIDE_W);
+    let h = Math.round(phoneH + BOTTOM_H);
+    const mon = await win.getCurrentMonitor?.().catch?.(() => null) ?? null;
+    const availW = mon?.size?.width ? mon.size.width / (mon.scaleFactor || 1) : window.screen.availWidth;
+    const availH = mon?.size?.height ? mon.size.height / (mon.scaleFactor || 1) : window.screen.availHeight;
+    if ((w > availW || h > availH) && availW && availH) {
+      const s = Math.min((availW - SIDE_W) / phoneW, (availH - BOTTOM_H) / phoneH);
+      scale = Math.max(1, Math.floor(s * (devicePixelRatio || 1)) || 1);
+      phoneW = (rotated ? ch : cw) * scale / (devicePixelRatio || 1);
+      phoneH = (rotated ? cw : ch) * scale / (devicePixelRatio || 1);
+      w = Math.round(phoneW + SIDE_W);
+      h = Math.round(phoneH + BOTTOM_H);
     }
-    await win.setSize(new (window.__TAURI__.core?.LogicalSize ?? LogicalSizeStub)(w, h));
-  } catch (e) { /* non-fatal: layout still fills whatever size we are */ }
+    const SizeCtor = window.__TAURI__.core?.LogicalSize ?? LogicalSizeStub;
+    await win.setSize(new SizeCtor(w, h));
+  } catch (e) { /* non-fatal: layout fills whatever size we are */ }
+  finally { autoFitInFlight = false; }
+  // After the window settles, re-fit the canvas to the new window size.
+  requestAnimationFrame(fit);
 }
-function LogicalSizeStub(w,h){ this.width=w; this.height=h; }
-async function autoFitWindowScale(scale){ fitScale = scale / devicePixelRatio || 1; fit(); }
+function LogicalSizeStub(w, h) { this.width = w; this.height = h; }
 
-window.addEventListener('resize', fit);
+// Window resize (user drag, or our own setSize) only re-fits the canvas — it
+// must NOT call autoFitWindow, or we get a setSize → resize → setSize loop.
+window.addEventListener('resize', () => requestAnimationFrame(fit));
 
 // --- Pointer → device touch, with display-rotation inversion ---------------
 // The canvas is CSS-rotated by displayTurns*90deg. To recover canvas-pixel

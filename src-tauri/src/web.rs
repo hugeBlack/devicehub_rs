@@ -197,12 +197,17 @@ async fn stream_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> axum:
 async fn stream_client(mut socket: WebSocket, state: AppState) {
     let mut rx = state.video.subscribe();
     while let Ok(chunk) = rx.recv().await {
+        // 16-byte header, then the HEVC Annex-B access unit at offset 16. The
+        // frontend reads timestamp@0, key@8, width@10, height@12, data@16, so the
+        // header must be exactly 16 bytes (8 ts + 1 key + 1 pad + 2 w + 2 h
+        // + 2 pad).
         let mut msg = Vec::with_capacity(16 + chunk.bytes.len());
         msg.extend_from_slice(&chunk.timestamp.to_be_bytes());
         msg.push(u8::from(chunk.key));
         msg.push(0);
         msg.extend_from_slice(&chunk.width.unwrap_or(0).to_be_bytes());
         msg.extend_from_slice(&chunk.height.unwrap_or(0).to_be_bytes());
+        msg.push(0);
         msg.push(0);
         msg.extend_from_slice(&chunk.bytes);
         if socket.send(Message::Binary(msg.into())).await.is_err() {
