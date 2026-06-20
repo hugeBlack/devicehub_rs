@@ -16,11 +16,11 @@
   #stage { flex: 1 1 auto; position: relative; display: grid; place-items: center;
            overflow: hidden; background: #050607; }
   #rotate-box { /* sized by JS to the displayed canvas box; the canvas rotates inside it */
-                position: relative; }
+                position: relative; display: grid; place-items: center; }
   canvas { display: block; background: #050607; transform-origin: center center;
-           touch-action: none; }
+           touch-action: none; position: absolute; }
   /* Control column: narrow, emoji-only buttons in a single vertical stack. */
-  #side { flex: 0 0 56px; border-left: 1px solid var(--line); background: var(--panel);
+  #side { flex: 0 0 40px; border-left: 1px solid var(--line); background: var(--panel);
           padding: 8px 6px; display: flex; flex-direction: column; gap: 6px;
           overflow-y: auto; align-items: stretch; }
   #side button { font-size: 20px; line-height: 1; padding: 6px 0; width: 100%;
@@ -209,10 +209,10 @@ function fit() {
   rotateBox.style.width = (boxW * scale) + 'px';
   rotateBox.style.height = (boxH * scale) + 'px';
   canvas.style.transform = `rotate(${displayTurns * 90}deg)`;
-  // The canvas keeps codedWidth/Height; CSS-scaled to the box. Rotation is around
-  // the center, so the rotated canvas lands inside the box.
-  canvas.style.width = (rotated ? ch : cw) * scale + 'px';
-  canvas.style.height = (rotated ? cw : ch) * scale + 'px';
+  // Keep the canvas in its decoded aspect ratio. The wrapper reserves the
+  // post-rotation footprint; CSS transform supplies the rotation itself.
+  canvas.style.width = (cw * scale) + 'px';
+  canvas.style.height = (ch * scale) + 'px';
   fitScale = scale;
 }
 
@@ -261,25 +261,14 @@ window.addEventListener('resize', () => requestAnimationFrame(fit));
 // then map into the canvas's (unrotated) pixel grid.
 function canvasPointer(ev) {
   const r = canvas.getBoundingClientRect(); // axis-aligned bounding box of rotated canvas
-  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  let dx = ev.clientX - cx, dy = ev.clientY - cy; // centered screen coords
-  // Undo clockwise display rotation: rotate point by -displayTurns*90deg.
-  const t = displayTurns % 4;
-  if (t === 1) { const x = dx; dx = -dy; dy = x; }       // -90
-  else if (t === 2) { dx = -dx; dy = -dy; }              // -180
-  else if (t === 3) { const x = dx; dx = dy; dy = -x; }  // -270
-  // Now dx,dy are in the canvas's own (unrotated) frame, centered. Convert to
-  // pixel coords: the canvas CSS box is (rotated? ch:cw) x (rotated? cw:ch) at
-  // fitScale; pixel extent per side = cssBox/2.
-  const rotated = t === 1 || t === 3;
-  const cssW = (rotated ? canvas.height : canvas.width) * fitScale;
-  const cssH = (rotated ? canvas.width : canvas.height) * fitScale;
-  const px = (dx / (cssW / 2) + 1) / 2;   // 0..1 across the canvas
-  const py = (dy / (cssH / 2) + 1) / 2;
-  const cxp = Math.min(Math.max(px, 0), 1) * canvas.width;
-  const cyp = Math.min(Math.max(py, 0), 1) * canvas.height;
-  return { inside: px >= 0 && px <= 1 && py >= 0 && py <= 1,
-           point: { x: cxp, y: cyp, width: canvas.width, height: canvas.height } };
+
+  let cxp = (ev.clientX - r.x) / r.width * canvas.width;
+  let cyp = (ev.clientY - r.y) / r.height * canvas.height;
+
+  return {
+    inside: true,
+    point: {x: cxp, y: cyp, width: canvas.width, height: canvas.height}
+  }
 }
 function endTouch(ev) {
   const point = ev ? canvasPointer(ev).point
@@ -308,8 +297,17 @@ window.addEventListener('blur', () => endTouch());
 document.querySelectorAll('[data-button]').forEach(b =>
   b.onclick = () => post({ type: 'button', name: b.dataset.button }));
 document.querySelectorAll('[data-rotate]').forEach(b =>
-  b.onclick = () => post({ type: 'rotate', direction: b.dataset.rotate }));
+  b.onclick = () => rotateDisplay(b.dataset.rotate));
 document.getElementById('keyframe').onclick = () => post({ type: 'keyframe' });
+
+function rotateDisplay(direction) {
+  const delta = direction === 'left' ? -1 : 1;
+  displayTurns = (displayTurns + delta + 4) % 4;
+  fit();
+  autoFitWindow();
+  post({ type: 'rotate', direction });
+  post({ type: 'keyframe' });
+}
 
 
 setTimeout(() => {
