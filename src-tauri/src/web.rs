@@ -1,28 +1,31 @@
-//! Browser frontend: stream depacketized HEVC to WebCodecs and send controls
-//! back over HTTP. This intentionally bypasses the ffmpeg/RGBA pipeline.
+//! Tauri web session: depacketize the device's RTP/HEVC stream and forward the
+//! Annex-B access units to the WebView over a localhost WebSocket (`/stream`),
+//! where WebCodecs decodes them onto a `<canvas>`. Input controls do NOT go
+//! through here — they're Tauri `invoke` commands in `lib.rs`, which feed the
+//! same `input` channel. This intentionally bypasses the ffmpeg/RGBA pipeline.
+//!
+//! `run` binds axum to `127.0.0.1:0` (an OS-chosen free port) and returns that
+//! port so `lib.rs` can hand the frontend the `ws://127.0.0.1:<port>/stream` URL.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::{
-    Json, Router,
+    Router,
     extract::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
-    response::{Html, IntoResponse},
-    routing::{get, post},
+    routing::get,
 };
 use idevice::{
     IdeviceService, ReadWrite, RsdService,
     core_device::{
         CallInfoBlob, DisplayServiceClient, Orientation as DevOrientation,
-        OrientationServiceClient, ReportBlock, RotationDirection, RtpPacket, SenderReport,
-        build_keyframe_request, build_liveness, build_screen_audio_offer, build_screen_video_offer,
-        build_start_audio_parameters, build_start_video_parameters,
-        hid::{IndigoHidClient, UniversalHidServiceClient},
-        is_rtcp,
+        OrientationServiceClient, PasteboardServiceClient, ReportBlock, RotationDirection,
+        RtpPacket, SenderReport, build_keyframe_request, build_liveness,
+        build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
+        build_start_video_parameters, hid::{IndigoHidClient, UniversalHidServiceClient}, is_rtcp,
     },
     core_device_proxy::CoreDeviceProxy,
     provider::IdeviceProvider,
@@ -30,14 +33,12 @@ use idevice::{
     tcp::handle::{AdapterHandle, UdpSocketHandle},
     usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::Serialize;
 use tokio::sync::{Notify, broadcast, mpsc::UnboundedReceiver};
 
-use crate::protocol::{InputCmd, KeyMods, RotateDir, norm, unrotate_norm};
+use crate::protocol::{ClipboardSlot, InputCmd, RotateDir};
 use crate::session;
 
-const DEFAULT_ADDR: &str = "127.0.0.1:8010";
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 const VIDEO_SENDER_PORT: u16 = 50001;
 const RTCP_REPORT_INTERVAL: Duration = Duration::from_secs(1);
@@ -56,12 +57,21 @@ const ANNEXB_START_CODE: [u8; 4] = [0, 0, 0, 1];
 const AUD_NAL: [u8; 3] = [0x46, 0x01, 0x50];
 const MAX_REORDER_BUFFER: usize = 128;
 
+/// Handles the IPC commands talk to: the input channel (for `control`), the
+/// stream metadata (for `meta` + coordinate un-rotation), and the keyframe
+/// `Notify` (for `keyframe`). The video broadcast sender is kept private to this
+/// module (only the `/stream` WebSocket reads it). Built by [`run`], published to
+/// `lib.rs`, and cloned cheaply (all fields are `Arc`).
+#[derive(Clone)]
+pub struct WebHandles {
+    pub input: tokio::sync::mpsc::UnboundedSender<InputCmd>,
+    pub meta: Arc<Mutex<StreamMeta>>,
+    pub keyframe: Arc<Notify>,
+}
+
 #[derive(Clone)]
 struct AppState {
     video: broadcast::Sender<VideoChunk>,
-    input: tokio::sync::mpsc::UnboundedSender<InputCmd>,
-    meta: Arc<Mutex<StreamMeta>>,
-    keyframe: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -74,13 +84,13 @@ struct VideoChunk {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-struct StreamMeta {
-    orientation: BrowserOrientation,
-    turns: u8,
-    stream_width: Option<u32>,
-    stream_height: Option<u32>,
-    display_width: Option<u32>,
-    display_height: Option<u32>,
+pub struct StreamMeta {
+    pub orientation: BrowserOrientation,
+    pub turns: u8,
+    pub stream_width: Option<u32>,
+    pub stream_height: Option<u32>,
+    pub display_width: Option<u32>,
+    pub display_height: Option<u32>,
 }
 
 impl Default for StreamMeta {
@@ -98,7 +108,7 @@ impl Default for StreamMeta {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]
-enum BrowserOrientation {
+pub enum BrowserOrientation {
     Portrait,
     PortraitUpsideDown,
     LandscapeLeft,
@@ -116,214 +126,71 @@ impl BrowserOrientation {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "kebab-case")]
-enum ControlRequest {
-    Tap {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    },
-    TouchDown {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    },
-    TouchMove {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    },
-    TouchUp {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    },
-    Text {
-        text: String,
-    },
-    Key {
-        key: String,
-        cmd: Option<bool>,
-        shift: Option<bool>,
-        ctrl: Option<bool>,
-        alt: Option<bool>,
-    },
-    Button {
-        name: String,
-    },
-    Rotate {
-        direction: String,
-    },
-    Keyframe,
-}
-
-pub async fn run(udid: Option<String>, addr: Option<String>) {
+/// Bring up the localhost WebSocket video server and the device session, running
+/// them concurrently until the session ends. Binds to `127.0.0.1:0` (an
+/// OS-chosen free port). Before entering its long-running `select!`, it publishes
+/// the session handles and the bound stream URL through the provided closures so
+/// the Tauri IPC commands (in `lib.rs`) can reach the session.
+///
+/// Runs the `select!` inline (no `tokio::spawn`) because the device clients hold
+/// `Box<dyn ReadWrite>` bounds that aren't `Send` across a spawn boundary. The
+/// caller is expected to run this on `block_on` and let it park for the app's
+/// lifetime.
+pub async fn run<F, G>(udid: Option<String>, publish_handles: F, publish_url: G)
+where
+    F: FnOnce(WebHandles),
+    G: FnOnce(String),
+{
     let (video_tx, _) = broadcast::channel(128);
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
     let meta = Arc::new(Mutex::new(StreamMeta::default()));
     let keyframe = Arc::new(Notify::new());
 
-    let state = AppState {
-        video: video_tx.clone(),
+    let handles = WebHandles {
         input: input_tx,
         meta: meta.clone(),
         keyframe: keyframe.clone(),
     };
-    let bind = addr.unwrap_or_else(|| {
-        std::env::var("DEVICEHUB_WEB_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string())
-    });
 
     let app = Router::new()
-        .route("/", get(index))
         .route("/stream", get(stream_ws))
-        .route("/control", post(control))
-        .route("/meta", get(meta_handler))
-        .with_state(state);
+        .with_state(AppState { video: video_tx.clone() });
 
-    match tokio::net::TcpListener::bind(&bind).await {
-        Ok(listener) => {
-            tracing::info!("web frontend listening on http://{bind}/");
-            tokio::select! {
-                _ = web_session(udid, video_tx, input_rx, meta, keyframe) => {}
-                res = axum::serve(listener, app) => {
-                    if let Err(e) = res {
-                        tracing::error!("web frontend stopped: {e}");
-                    }
-                }
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("failed to bind video WS port: {e}");
+            return;
+        }
+    };
+    let port = match listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => {
+            tracing::error!("failed to read bound WS port: {e}");
+            return;
+        }
+    };
+    let url = format!("ws://127.0.0.1:{port}/stream");
+    tracing::info!("video websocket listening on {url}");
+
+    // Publish before the long-running select!, so the IPC commands have targets
+    // by the time the window loads.
+    publish_handles(handles);
+    publish_url(url);
+
+    // Inline (not spawned): the session's device clients aren't `Send`. Both
+    // halves run concurrently on this task until one ends.
+    tokio::select! {
+        _ = web_session(udid, video_tx, input_rx, meta, keyframe) => {}
+        res = axum::serve(listener, app) => {
+            if let Err(e) = res {
+                tracing::error!("video websocket server stopped: {e}");
             }
-        }
-        Err(e) => tracing::error!("web frontend failed to bind {bind}: {e}"),
-    }
-}
-
-async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
-}
-
-async fn meta_handler(State(state): State<AppState>) -> Json<StreamMeta> {
-    Json(*state.meta.lock().unwrap())
-}
-
-async fn control(
-    State(state): State<AppState>,
-    Json(req): Json<ControlRequest>,
-) -> impl IntoResponse {
-    match to_input_cmd(req, state.meta.lock().unwrap().turns) {
-        Ok(ControlAction::Input(cmd)) => {
-            if state.input.send(cmd).is_err() {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error":"session is down"})),
-                );
-            }
-            return (StatusCode::OK, Json(json!({"ok":true})));
-        }
-        Ok(ControlAction::Keyframe) => {
-            state.keyframe.notify_one();
-            return (StatusCode::OK, Json(json!({"ok":true})));
-        }
-        Err(message) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error":message})));
         }
     }
 }
 
-enum ControlAction {
-    Input(InputCmd),
-    Keyframe,
-}
-
-fn to_input_cmd(req: ControlRequest, turns: u8) -> Result<ControlAction, String> {
-    Ok(ControlAction::Input(match req {
-        ControlRequest::Tap {
-            x,
-            y,
-            width,
-            height,
-        } => {
-            let (x, y) = to_device(x, y, width, height, turns)?;
-            InputCmd::Tap { x, y }
-        }
-        ControlRequest::TouchDown {
-            x,
-            y,
-            width,
-            height,
-        } => {
-            let (x, y) = to_device(x, y, width, height, turns)?;
-            InputCmd::TouchDown { x, y }
-        }
-        ControlRequest::TouchMove {
-            x,
-            y,
-            width,
-            height,
-        } => {
-            let (x, y) = to_device(x, y, width, height, turns)?;
-            InputCmd::TouchMove { x, y }
-        }
-        ControlRequest::TouchUp {
-            x,
-            y,
-            width,
-            height,
-        } => {
-            let (x, y) = to_device(x, y, width, height, turns)?;
-            InputCmd::TouchUp { x, y }
-        }
-        ControlRequest::Text { text } => InputCmd::Text(text),
-        ControlRequest::Key {
-            key,
-            cmd,
-            shift,
-            ctrl,
-            alt,
-        } => {
-            let (usage, needs_shift) =
-                key_usage(&key).ok_or_else(|| format!("unknown key: {key}"))?;
-            let mods = KeyMods {
-                cmd: cmd.unwrap_or(false),
-                shift: shift.unwrap_or(false) || needs_shift,
-                ctrl: ctrl.unwrap_or(false),
-                alt: alt.unwrap_or(false),
-            };
-            if mods.cmd || mods.shift || mods.ctrl || mods.alt {
-                InputCmd::KeyCombo { usage, mods }
-            } else {
-                InputCmd::KeyUsage(usage)
-            }
-        }
-        ControlRequest::Button { name } => {
-            InputCmd::Button(button_label(&name).ok_or_else(|| format!("unknown button: {name}"))?)
-        }
-        ControlRequest::Rotate { direction } => {
-            let dir = match direction.as_str() {
-                "left" => RotateDir::Left,
-                "right" => RotateDir::Right,
-                _ => return Err("direction must be left or right".into()),
-            };
-            InputCmd::Rotate(dir)
-        }
-        ControlRequest::Keyframe => return Ok(ControlAction::Keyframe),
-    }))
-}
-
-fn to_device(x: f32, y: f32, width: f32, height: f32, turns: u8) -> Result<(u16, u16), String> {
-    if width <= 0.0 || height <= 0.0 {
-        return Err("invalid display size".into());
-    }
-    let dx = (x / width).clamp(0.0, 1.0);
-    let dy = (y / height).clamp(0.0, 1.0);
-    let (nx, ny) = unrotate_norm(dx, dy, turns);
-    Ok((norm(nx), norm(ny)))
-}
-
-async fn stream_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+async fn stream_ws(ws: WebSocketUpgrade, State(state): State<AppState>) -> axum::response::Response {
     ws.on_upgrade(move |socket| stream_client(socket, state))
 }
 
@@ -389,6 +256,17 @@ async fn web_session_inner(
     let mut indigo = IndigoHidClient::connect_rsd(&mut adapter, &mut handshake)
         .await
         .map_err(|e| format!("no hid.indigo: {e:?}"))?;
+
+    // Clipboard sync is best-effort: run without it if the service is unavailable.
+    let pasteboard = match PasteboardServiceClient::connect_rsd(&mut adapter, &mut handshake).await
+    {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("no pasteboardservice; clipboard sync disabled: {e:?}");
+            None
+        }
+    };
+
     let mut orientation =
         match OrientationServiceClient::connect_rsd(&mut adapter, &mut handshake).await {
             Ok(c) => Some(c),
@@ -406,6 +284,9 @@ async fn web_session_inner(
     let frame_beat = Arc::new(Notify::new());
     let corruption = Arc::new(Notify::new());
     let orientation_view = WebOrientationSlot { meta: meta.clone() };
+    // The "copied" toast has no Tauri UI yet; events are dropped here. The slot
+    // is kept so `clipboard_task`'s signature matches the shared implementation.
+    let clipboard_slot = ClipboardSlot::default();
     let cname = format!("devicehub@{}", adapter.host_ip());
 
     tokio::select! {
@@ -416,6 +297,7 @@ async fn web_session_inner(
         _ = forward_manual_keyframes(manual_keyframe, &corruption) => {}
         _ = rtcp_recv_task(rtcp_udp.clone(), rtcp.clone()) => {}
         _ = rtcp_send_task(video_udp, rtcp_udp, rtcp, our_ssrc, cname, &corruption) => {}
+        _ = session::clipboard_task(pasteboard, clipboard_slot, &mut adapter, &mut handshake) => {}
         _ = web_input_loop(&mut touch, &mut indigo, &mut orientation, &orientation_view, input_rx) => {}
     }
 
@@ -1310,87 +1192,3 @@ async fn connect_provider(udid: Option<String>) -> Result<Box<dyn IdeviceProvide
     };
     Ok(Box::new(dev.to_provider(addr, "devicehub_rs_web")))
 }
-
-fn key_usage(name: &str) -> Option<(u64, bool)> {
-    if name.chars().count() == 1 {
-        return ascii_to_usage(name.chars().next()?);
-    }
-    Some((match name.to_ascii_lowercase().as_str() {
-        "enter" | "return" => 0x28,
-        "escape" | "esc" => 0x29,
-        "backspace" => 0x2a,
-        "tab" => 0x2b,
-        "delete" | "del" => 0x4c,
-        "right" => 0x4f,
-        "left" => 0x50,
-        "down" => 0x51,
-        "up" => 0x52,
-        "home" => 0x4a,
-        "end" => 0x4d,
-        "pageup" => 0x4b,
-        "pagedown" => 0x4e,
-        "space" => return ascii_to_usage(' '),
-        _ => return None,
-    }, false))
-}
-
-fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
-    Some(match c {
-        'a'..='z' => (0x04 + (c as u64 - 'a' as u64), false),
-        'A'..='Z' => (0x04 + (c as u64 - 'A' as u64), true),
-        '1'..='9' => (0x1e + (c as u64 - '1' as u64), false),
-        '0' => (0x27, false),
-        '\n' => (0x28, false),
-        '\t' => (0x2b, false),
-        ' ' => (0x2c, false),
-        '!' => (0x1e, true),
-        '@' => (0x1f, true),
-        '#' => (0x20, true),
-        '$' => (0x21, true),
-        '%' => (0x22, true),
-        '^' => (0x23, true),
-        '&' => (0x24, true),
-        '*' => (0x25, true),
-        '(' => (0x26, true),
-        ')' => (0x27, true),
-        '-' => (0x2d, false),
-        '_' => (0x2d, true),
-        '=' => (0x2e, false),
-        '+' => (0x2e, true),
-        '[' => (0x2f, false),
-        '{' => (0x2f, true),
-        ']' => (0x30, false),
-        '}' => (0x30, true),
-        '\\' => (0x31, false),
-        '|' => (0x31, true),
-        ';' => (0x33, false),
-        ':' => (0x33, true),
-        '\'' => (0x34, false),
-        '"' => (0x34, true),
-        '`' => (0x35, false),
-        '~' => (0x35, true),
-        ',' => (0x36, false),
-        '<' => (0x36, true),
-        '.' => (0x37, false),
-        '>' => (0x37, true),
-        '/' => (0x38, false),
-        '?' => (0x38, true),
-        _ => return None,
-    })
-}
-
-fn button_label(name: &str) -> Option<&'static str> {
-    Some(match name.to_ascii_lowercase().replace('_', "-").as_str() {
-        "home" => "home",
-        "lock" | "power" | "sleep" => "lock",
-        "volume-up" | "volup" => "volume-up",
-        "volume-down" | "voldown" => "volume-down",
-        "mute" | "ring" => "mute",
-        "siri" => "siri",
-        "action" => "action",
-        _ => return None,
-    })
-}
-
-const INDEX_HTML: &str = include_str!("web/index.html");
-

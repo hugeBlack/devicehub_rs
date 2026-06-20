@@ -1,55 +1,6 @@
-[package]
-name = "devicehub_rs"
-version = "0.1.0"
-edition = "2024"
-description = "Open-source iOS Device Hub: live screen mirror + remote control (touch, keyboard, hardware buttons) over CoreDevice"
-license = "MIT"
-
-[dependencies]
-idevice = { version = "0.1.63", features = ["full"] }
-# `persistence` lets eframe store our VNC settings (host/port/password/enabled)
-# in a platform-appropriate config dir across launches.
-eframe = { version = "0.29", features = ["persistence"] }
-# DES, for verifying the RFB (VNC) authentication challenge response against the
-# user-configured password. cipher 0.4 is already in the tree (via idevice).
-des = "0.8"
-tokio = { version = "1", features = [
-  "rt-multi-thread",
-  "macros",
-  "time",
-  "io-util",
-  "sync",
-  "process",
-] }
-
-uuid = { version = "1", features = ["v4"] }
-# Host clipboard access for two-way clipboard sync. `image-data` enables
-# `get_image`/`set_image` (raw RGBA); the rest of arboard's defaults are
-# platform clipboard backends we don't need on macOS.
-arboard = { version = "3", default-features = false, features = ["image-data"] }
-# Transcode between the device's encoded pasteboard images (PNG/JPEG/TIFF) and
-# arboard's raw RGBA. Only the codecs we sync are enabled.
-image = { version = "0.25", default-features = false, features = [
-  "png",
-  "jpeg",
-  "tiff",
-] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# MCP server: exposes the device's screen + input as tools an agent can call,
-# over streamable HTTP (alongside the egui UI and the VNC server). `server` and
-# `macros` are on by default; we add the streamable-HTTP transport.
-rmcp = { version = "1.7", features = ["transport-streamable-http-server"] }
-# The HTTP server the streamable-HTTP MCP transport mounts into (rmcp targets
-# axum 0.8).
-axum = { version = "0.8", features = ["ws"] }
-# Encode screenshot PNGs as base64 for MCP image content, and build the
-# device-list / status tool payloads.
-base64 = "0.22"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# Zero-cost reinterpret of decoded RGBA bytes as egui `Color32` for texture upload.
-bytemuck = "1"
-# Deflate for the VNC `Zlib` encoding (RFB encoding 6): we compress only the
-# changed rectangles of each frame over a single persistent stream per client.
-flate2 = "1"
+# Workspace root. The actual application is the Tauri binary in `src-tauri/`;
+# all dependencies live there. This file only declares the workspace so `cargo`
+# and `cargo tauri` resolve member crates correctly.
+[workspace]
+members = ["src-tauri"]
+resolver = "2"

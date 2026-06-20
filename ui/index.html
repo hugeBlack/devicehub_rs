@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeviceHub</title>
+<style>
+  :root { --bg: #101316; --panel: #171c21; --line: #29313a; --line2: #3a4652;
+          --fg: #eef2f5; --muted: #9fb0bf; --accent: #1e88e5; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+               font: 14px system-ui, sans-serif; overflow: hidden; }
+  /* Top region = phone + control column; bottom region = text input. */
+  #app { display: flex; flex-direction: column; height: 100vh; }
+  #top { flex: 1 1 auto; display: flex; min-height: 0; }
+  /* Canvas area: fills leftover width, centers the (possibly rotated) canvas. */
+  #stage { flex: 1 1 auto; position: relative; display: grid; place-items: center;
+           overflow: hidden; background: #050607; }
+  #rotate-box { /* sized by JS to the displayed canvas box; the canvas rotates inside it */
+                position: relative; }
+  canvas { display: block; background: #050607; transform-origin: center center;
+           touch-action: none; }
+  /* Control column: a single vertical stack of buttons. */
+  #side { flex: 0 0 128px; border-left: 1px solid var(--line); background: var(--panel);
+          padding: 10px; display: flex; flex-direction: column; gap: 8px;
+          overflow-y: auto; }
+  #side .status { color: var(--muted); min-height: 32px; font-size: 12px; }
+  #side .label { color: var(--muted); font-size: 11px; text-transform: uppercase;
+                 letter-spacing: .04em; margin-top: 6px; }
+  button, input { font: inherit; border: 1px solid var(--line2); background: #222a31;
+                  color: var(--fg); padding: 8px; border-radius: 6px; }
+  button { cursor: pointer; width: 100%; }
+  button:hover { background: #2b3540; }
+  button.danger:hover { background: #3a2326; }
+  #bottom { flex: 0 0 auto; display: flex; gap: 8px; padding: 10px;
+            border-top: 1px solid var(--line); background: var(--panel); }
+  #text { flex: 1 1 auto; }
+  #bottom .hint { color: var(--muted); align-self: center; font-size: 12px; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top">
+    <div id="stage">
+      <div id="rotate-box"><canvas id="screen"></canvas></div>
+    </div>
+    <div id="side">
+      <div class="status" id="status">starting…</div>
+      <button data-button="home">Home</button>
+      <button data-button="lock">Lock</button>
+      <button data-button="volume-down">Vol −</button>
+      <button data-button="volume-up">Vol +</button>
+      <div class="label">Rotate device</div>
+      <button data-rotate="left">Rot ◀</button>
+      <button data-rotate="right">Rot ▶</button>
+      <div class="label">Rotate display</div>
+      <button id="disp-left">Disp ◀</button>
+      <button id="disp-right">Disp ▶</button>
+      <button id="keyframe">Keyframe</button>
+    </div>
+  </div>
+  <div id="bottom">
+    <input id="text" placeholder="Type text and press Enter to send to device">
+    <span class="hint">⏎ send</span>
+  </div>
+</div>
+<script>
+// --- Tauri IPC (withGlobalTauri injects window.__TAURI__) -------------------
+const { invoke } = window.__TAURI__?.core ?? {};
+const win = window.__TAURI__?.window?.getCurrentWindow?.()
+         ?? window.__TAURI__?.window;
+
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const rotateBox = document.getElementById('rotate-box');
+const stage = document.getElementById('stage');
+
+let decoder, configured = false;
+let pointerDown = false, activePointerId = null;
+let displayTurns = 0;          // client-only CSS rotation (0..3 quarter-turns CW)
+let fitScale = 1;              // px-per-canvas-px chosen by auto-fit
+const SIDE_W = 128, BOTTOM_H = 52; // approx chrome sizes; refined from layout below
+
+function setStatus(t) { statusEl.textContent = t; }
+
+async function post(body) {
+  if (!invoke) { setStatus('Tauri IPC unavailable'); return; }
+  try { await invoke('control', { req: body }); }
+  catch (e) { setStatus('control error: ' + e); }
+}
+
+// --- Decoder + video stream -------------------------------------------------
+async function configureDecoder(width, height) {
+  if (configured) return;
+  if (!width || !height) { setStatus('waiting for stream dimensions…'); return; }
+  const config = { codec: 'hev1.1.6.L93.B0', codedWidth: width, codedHeight: height,
+                   hardwareAcceleration: 'prefer-hardware' };
+  if (!('VideoDecoder' in window)) throw new Error('WebCodecs VideoDecoder unavailable');
+  const support = await VideoDecoder.isConfigSupported(config);
+  if (!support.supported) throw new Error('HEVC WebCodecs config not supported');
+  decoder = new VideoDecoder({
+    output: frame => {
+      const w = frame.codedWidth, h = frame.codedHeight;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w; canvas.height = h;
+        applyLayout();
+      }
+      ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      frame.close();
+    },
+    error: e => setStatus('decoder error: ' + e.message),
+  });
+  decoder.configure(support.config);
+  configured = true;
+}
+
+async function onChunk(buf) {
+  const view = new DataView(buf);
+  const timestamp = Number(view.getBigUint64(0));
+  const key = view.getUint8(8) === 1;
+  const width = view.getUint16(10);
+  const height = view.getUint16(12);
+  await configureDecoder(width, height);
+  if (!configured) return;
+  // 16-byte header (8 ts + 1 key + 1 pad + 2 w + 2 h + 1 pad + 1 pad-then-data);
+  // the backend writes a 16-byte header, data begins at offset 16.
+  const data = new Uint8Array(buf, 16);
+  decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data }));
+}
+
+async function connectStream() {
+  if (!invoke) { setStatus('Tauri IPC unavailable'); return; }
+  let url = '';
+  for (let i = 0; i < 60 && !url; i++) {
+    url = await invoke('stream_url');
+    if (!url) await new Promise(r => setTimeout(r, 250));
+  }
+  if (!url) { setStatus('no video stream'); return; }
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => setStatus('waiting for video…');
+  ws.onmessage = ev => onChunk(ev.data).catch(e => setStatus(e.message));
+  ws.onclose = () => { setStatus('stream disconnected, retrying…'); setTimeout(connectStream, 1000); };
+  ws.onerror = () => ws.close();
+}
+connectStream();
+
+// --- Layout: size the rotated canvas box to fill the stage, then auto-fit ---
+function applyLayout() {
+  const cw = canvas.width, ch = canvas.height;
+  if (!cw || !ch) return;
+  const deg = displayTurns * 90;
+  const rotated = displayTurns % 2 === 1;          // w/h swap vs the canvas
+  // The box the rotated canvas occupies in CSS pixels:
+  const boxW = rotated ? ch : cw, boxH = rotated ? cw : ch;
+  rotateBox.style.width = boxW + 'px';
+  rotateBox.style.height = boxH + 'px';
+  canvas.style.transform = `rotate(${deg}deg)`;
+  // Scale so the box fits the stage while keeping aspect; cap to screen.
+  fit();
+}
+
+function fit() {
+  if (!canvas.width || !canvas.height) return;
+  const sw = stage.clientWidth, sh = stage.clientHeight;
+  if (!sw || !sh) return;
+  const rotated = displayTurns % 2 === 1;
+  const cw = canvas.width, ch = canvas.height;
+  const boxW = rotated ? ch : cw, boxH = rotated ? cw : ch;
+  const scale = Math.min(sw / boxW, sh / boxH);
+  rotateBox.style.width = (boxW * scale) + 'px';
+  rotateBox.style.height = (boxH * scale) + 'px';
+  // The canvas itself keeps codedWidth/Height; we scale via CSS to the box, and
+  // the rotation happens around its center so it lands inside the box.
+  canvas.style.width = (rotated ? ch : cw) * scale + 'px';
+  canvas.style.height = (rotated ? cw : ch) * scale + 'px';
+  fitScale = scale;
+  autoFitWindow();
+}
+
+// --- Window auto-fit: phone + control column fills the window ---------------
+async function autoFitWindow() {
+  if (!win?.setSize) return;
+  const rotated = displayTurns % 2 === 1;
+  const cw = canvas.width, ch = canvas.height;
+  if (!cw || !ch) return;
+  // Pick a scale that keeps the window on-screen. Use the stage's current scale
+  // as a hint, but cap by the monitor work area.
+  let scale = Math.max(1, Math.round(fitScale * devicePixelRatio || 1));
+  scale = Math.min(scale, 3);
+  const phoneW = (rotated ? ch : cw) * scale / devicePixelRatio;
+  const phoneH = (rotated ? cw : ch) * scale / devicePixelRatio;
+  const w = Math.round(phoneW + SIDE_W);
+  const h = Math.round(phoneH + BOTTOM_H);
+  try {
+    const mon = await win.getCurrentMonitor?.() ?? null;
+    const availW = mon?.size?.width ? mon.size.width / (mon.scaleFactor||1) : window.screen.availWidth;
+    const availH = mon?.size?.height ? mon.size.height / (mon.scaleFactor||1) : window.screen.availHeight;
+    if (w > availW || h > availH) {
+      const s = Math.min((availW - SIDE_W) / phoneW, (availH - BOTTOM_H) / phoneH, scale);
+      scale = Math.max(1, Math.floor(s));
+      return autoFitWindowScale(scale);
+    }
+    await win.setSize(new (window.__TAURI__.core?.LogicalSize ?? LogicalSizeStub)(w, h));
+  } catch (e) { /* non-fatal: layout still fills whatever size we are */ }
+}
+function LogicalSizeStub(w,h){ this.width=w; this.height=h; }
+async function autoFitWindowScale(scale){ fitScale = scale / devicePixelRatio || 1; fit(); }
+
+window.addEventListener('resize', fit);
+
+// --- Pointer → device touch, with display-rotation inversion ---------------
+// The canvas is CSS-rotated by displayTurns*90deg. To recover canvas-pixel
+// coords, rotate the pointer around the canvas center by -displayTurns*90deg,
+// then map into the canvas's (unrotated) pixel grid.
+function canvasPointer(ev) {
+  const r = canvas.getBoundingClientRect(); // axis-aligned bounding box of rotated canvas
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  let dx = ev.clientX - cx, dy = ev.clientY - cy; // centered screen coords
+  // Undo clockwise display rotation: rotate point by -displayTurns*90deg.
+  const t = displayTurns % 4;
+  if (t === 1) { const x = dx; dx = -dy; dy = x; }       // -90
+  else if (t === 2) { dx = -dx; dy = -dy; }              // -180
+  else if (t === 3) { const x = dx; dx = dy; dy = -x; }  // -270
+  // Now dx,dy are in the canvas's own (unrotated) frame, centered. Convert to
+  // pixel coords: the canvas CSS box is (rotated? ch:cw) x (rotated? cw:ch) at
+  // fitScale; pixel extent per side = cssBox/2.
+  const rotated = t === 1 || t === 3;
+  const cssW = (rotated ? canvas.height : canvas.width) * fitScale;
+  const cssH = (rotated ? canvas.width : canvas.height) * fitScale;
+  const px = (dx / (cssW / 2) + 1) / 2;   // 0..1 across the canvas
+  const py = (dy / (cssH / 2) + 1) / 2;
+  const cxp = Math.min(Math.max(px, 0), 1) * canvas.width;
+  const cyp = Math.min(Math.max(py, 0), 1) * canvas.height;
+  return { inside: px >= 0 && px <= 1 && py >= 0 && py <= 1,
+           point: { x: cxp, y: cyp, width: canvas.width, height: canvas.height } };
+}
+function endTouch(ev) {
+  const point = ev ? canvasPointer(ev).point
+                   : { x: 0, y: 0, width: canvas.width, height: canvas.height };
+  if (ev && canvas.hasPointerCapture?.(ev.pointerId)) canvas.releasePointerCapture(ev.pointerId);
+  pointerDown = false; activePointerId = null;
+  post({ type: 'touch-up', ...point });
+}
+canvas.addEventListener('pointerdown', ev => {
+  if (ev.button !== 0) return;
+  pointerDown = true; activePointerId = ev.pointerId;
+  canvas.setPointerCapture?.(ev.pointerId);
+  post({ type: 'touch-down', ...canvasPointer(ev).point });
+});
+canvas.addEventListener('pointermove', ev => {
+  if (!pointerDown || ev.pointerId !== activePointerId) return;
+  post({ type: 'touch-move', ...canvasPointer(ev).point });
+});
+canvas.addEventListener('pointerup', endTouch);
+canvas.addEventListener('pointercancel', endTouch);
+canvas.addEventListener('lostpointercapture', endTouch);
+canvas.addEventListener('contextmenu', ev => { ev.preventDefault(); post({ type: 'button', name: 'home' }); });
+window.addEventListener('blur', () => endTouch());
+
+// --- Buttons ----------------------------------------------------------------
+document.querySelectorAll('[data-button]').forEach(b =>
+  b.onclick = () => post({ type: 'button', name: b.dataset.button }));
+document.querySelectorAll('[data-rotate]').forEach(b =>
+  b.onclick = () => post({ type: 'rotate', direction: b.dataset.rotate }));
+document.getElementById('keyframe').onclick = () => post({ type: 'keyframe' });
+
+// Display-rotate: client-only, no command to the device.
+function rotateDisplay(delta) {
+  displayTurns = (displayTurns + delta + 4) % 4;
+  applyLayout();
+}
+document.getElementById('disp-left').onclick  = () => rotateDisplay(-1);
+document.getElementById('disp-right').onclick = () => rotateDisplay(+1);
+
+// --- Text input + global keyboard ------------------------------------------
+const textEl = document.getElementById('text');
+textEl.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { post({ type: 'text', text: textEl.value }); textEl.value = ''; }
+  ev.stopPropagation();
+});
+document.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'INPUT') return;
+  const key = ({Enter:'enter', Escape:'escape', Backspace:'backspace', Tab:'tab',
+                Delete:'delete', ArrowUp:'up', ArrowDown:'down',
+                ArrowLeft:'left', ArrowRight:'right'})[ev.key]
+            || (ev.key.length === 1 ? ev.key : null);
+  if (key) {
+    post({ type: 'key', key, cmd: ev.metaKey, ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey });
+    ev.preventDefault();
+  }
+});
+</script>
+</body>
+</html>

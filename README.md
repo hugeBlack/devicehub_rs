@@ -1,135 +1,105 @@
-# devicehub_rs
+# devicehub
 
-An open-source iOS **Device Hub** in Rust: a live screen mirror of an iOS device
-plus full remote control. Tap, drag, swipe, type, and hardware buttons over
-Apple's CoreDevice (DDI) services. No Xcode required.
+An open-source iOS **Device Hub**: a Tauri desktop app that mirrors an iOS
+device's screen live and gives full remote control — tap, drag, swipe, type,
+hardware buttons, rotation, and bidirectional clipboard sync — over Apple's
+CoreDevice (DDI) services. No Xcode required.
 
-It's a thin GUI on top of the [`idevice`](../idevice) crate's CoreDevice
-`display_stream` + `hid` support:
+It's a thin frontend on top of the [`idevice`](https://crates.io/crates/idevice)
+crate's CoreDevice `display_stream` + `hid` support:
 
 - **Screen** — `com.apple.coredevice.displayservice` streams plaintext
-  RTP/HEVC, which we depacketize (RFC 7798) and decode with `ffmpeg`.
-- **Input** — `com.apple.coredevice.hid.*` carries touch (resolution-independent
-  normalized coordinates), keyboard, hardware buttons, and the digital crown.
+  RTP/HEVC. We depacketize it (RFC 7798) in Rust and forward the Annex-B
+  access units to the WebView over a localhost WebSocket, where WebCodecs
+  decodes them onto a `<canvas>`. **No `ffmpeg` required.**
+- **Input** — `com.apple.corecoredevice.hid.*` carries touch
+  (resolution-independent normalized coordinates), keyboard, hardware buttons.
+  Controls flow from the frontend as Tauri `invoke` commands, not HTTP.
 
 ## Requirements
 
-- An iOS device paired and reachable over usbmuxd (USB or network)
-  with developer mode on and the DDI mounted.
-- `ffmpeg` on your `PATH` (used to decode HEVC). On macOS: `brew install ffmpeg`.
+- An iOS device paired and reachable over usbmuxd (USB or network) with
+  developer mode on and the DDI mounted.
 - The device must support the CoreDevice DDI display + HID services (recent iOS).
+- A WebView with HEVC WebCodecs support. On Windows this is WebView2
+  (preinstalled on Windows 10/11) **plus** the "HEVC Video Extensions" from the
+  Microsoft Store. On macOS, Safari/WebKit provides it out of the box.
 
 ## Run
 
 ```sh
-cargo run --release                              # first connected device
-RUST_LOG=devicehub_rs=info cargo run --release   # with logs
+cargo tauri dev                     # development (hot webview, debug)
+cargo tauri build                   # production bundle
+# or, without the Tauri CLI:
+cargo run -p devicehub
+DEVICEHUB_UDID=<udid> cargo run -p devicehub   # target a specific device
+RUST_LOG=devicehub=info cargo run -p devicehub # with logs
 ```
 
-A window opens showing the device screen and a side panel of hardware buttons.
+A window opens showing the device screen on the left and a single control column
+on the right, with a text-input bar across the bottom. The window auto-fits so
+the phone picture + control column fill it.
 
 ## Controls
 
-| Host gesture | Device action |
-| ----------------------- | ------------------------ |
-| Click | Tap |
-| Press, move, release | Touch drag (move/slider) |
-| Two-finger scroll | Live touch scroll (follows the trackpad) |
-| Type | Keyboard input |
-| Side-panel buttons | Home / Lock / Volume / Mute / Siri |
-| Copy on either side | Clipboard auto-syncs host ⇄ device |
+| Host gesture / control        | Device action                         |
+| ----------------------------- | ------------------------------------- |
+| Click                         | Tap                                   |
+| Press, move, release          | Touch drag (move/slider)              |
+| Right-click on the screen     | Home button                           |
+| Side-column buttons           | Home / Lock / Volume / Keyframe       |
+| **Rot ◀ / Rot ▶**            | Rotate the *device* (orientation svc) |
+| **Disp ◀ / Disp ▶**          | Rotate the *displayed picture* only (client-side; no command sent) |
+| Type in the bottom box + Enter| Send text to the device               |
+| Type (focus outside the box)  | Keyboard input                        |
 
 Special keys (Enter, Backspace, Tab, Esc, arrows, Delete, Home/End/PageUp/Down)
-are forwarded as their HID usages.
+are forwarded as their HID usages, with ⌘/⌃/⌥/⇧ chords.
+
+## Display rotation vs. device rotation
+
+Two distinct rotation controls:
+
+- **Rot ◀ / Rot ▶** send a rotate command to the device's CoreDevice
+  orientation service — the device actually rotates (and the stream re-orients).
+- **Disp ◀ / Disp ▶** only rotate the picture you see, by 90° steps, purely in
+  the UI. They never talk to the device, so the touch coordinates are un-rotated
+  back into the device's space before being sent — taps still land where you
+  aimed, even with the display rotated.
 
 ## Clipboard sync
 
-Text copied on either side is mirrored to the other automatically, over the
-`com.apple.coredevice.pasteboardservice` XPC service.
-
-## VNC server
-
-A device can also be exposed over VNC, so any standard client (TigerVNC,
-RealVNC, macOS Screen Sharing, etc) can mirror and control it without the egui
-window. In the side panel under "VNC server", set the **Port** (default `5900`)
-and tick **Enable**; the status line shows the bound address and connected-client
-count. Then point a client at `localhost:<port>`.
-
-The server binds to `127.0.0.1` (loopback) only. There is no real
-authentication, but if your client asks for a password (older clients always do),
-type anything: the server offers VNC authentication but accepts **any** password.
-MacOS screen sharing is silly, I guess.
-
-Details (`src/vnc.rs`):
-
-- **Protocol:** RFB 3.8, Raw encoding (full frames throttled to ~30 fps). It
-  honours the client's `SetPixelFormat` (true-colour 16/32-bpp).
-- **Orientation:** frames are rotated upright and pointer coordinates inverse-
-  rotated back into the device's native touch space, reusing the same
-  `unrotate_norm` mapping as the UI. On rotation/resolution change it sends an
-  `ExtendedDesktopSize`/`DesktopSize` update to clients that support it.
-- **Input:** left button -> live touch (down/move/up, so press-and-hold and drag
-  work); keysyms map to the same HID usages as the UI, including ⌘/⌃/⌥ chords.
-- **Auth:** offers "None" and VNC authentication, accepting any password (the
-  bind is loopback-only). Older clients that always prompt — type anything.
-- Compression (zlib/Tight) and wheel-to-scroll aren't implemented yet (drag
-  still scrolls).
-
-## MCP server (agent control)
-
-The device is also exposed as an [MCP](https://modelcontextprotocol.io) server,
-so an AI agent can use the iPhone the same way a person does through the UI:
-**look at the screen, then act, then look again.** It's a third frontend onto
-the same live session as the window and the VNC server.
-
-It starts automatically with the app and serves streamable HTTP at
-`http://127.0.0.1:8009/mcp` (override the bind with the `DEVICEHUB_MCP_ADDR`
-environment variable — e.g. `0.0.0.0:8009` to reach it from another machine;
-there's no auth, so keep it on a trusted network).
-
-Point any MCP client at it, e.g. for Claude Code:
-
-```sh
-claude mcp add --transport http devicehub http://127.0.0.1:8009/mcp
-```
-
-Tools (`src/mcp.rs`):
-
-- **`screenshot`** — returns the current screen as a PNG plus its pixel size.
-  This is the agent's vision; tap/swipe coordinates are pixels in this image. A
-  labeled coordinate grid is overlaid by default (magenta lines every 100px,
-  values labeled on all four edges every 500px) so a model can read coordinates
-  straight off the image rather than estimating — pass `grid: false` for a clean
-  shot.
-- **`tap`**, **`swipe`** — pointer input at screenshot pixel coordinates
-  (swipe synthesizes a down/move/up drag whose `duration_ms` sets the velocity).
-- **`type_text`**, **`press_key`** (enter, escape, arrows, …), **`press_button`**
-  (home, lock, volume, mute, siri, action), **`rotate`** (left/right).
-- **`list_devices`**, **`connect_device`** (waits for the screen to stream),
-  **`status`** (active device, stream state, screen size, orientation).
-
-Like the VNC server it reads the same `FrameSlot` and writes the same
-`InputSink`, and it holds the picker slots + the manager's `ControlCmd` channel
-so it can list and switch devices. Coordinates use the same `unrotate_norm`
-orientation math as the UI/VNC, so taps land where the agent aimed even when the
-device is rotated. A human can watch (and take over) in the window while the
-agent drives. See `mcp::serve` (spawned in `main.rs` alongside `vnc::supervise`).
+Text and images copied on either side are mirrored to the other automatically,
+over `com.apple.coredevice.pasteboardservice` (the same implementation the
+previous GUI used). Host clipboard access is via `arboard`; device push
+notifications drive device → host, host → device is polled. Best-effort: if the
+pasteboard service is unavailable, sync is silently disabled.
 
 ## Architecture
 
-- The egui UI runs on the main thread.
-- A dedicated tokio runtime thread owns the device session: the tunnel, the
-  screen media stream, the `ffmpeg` decoder, and the HID surfaces.
-- They communicate only through shared slots + an input-command channel
-  (see `src/protocol.rs`):
-  - decode task → `FrameSlot` → UI, any VNC client, **and** the MCP server
-    (each tracks the latest frame by version; intermediate frames dropped)
-  - UI / VNC / MCP → `InputCmd` channel → session input loop
+- The Tauri window runs the WebView on the main thread.
+- A dedicated OS thread owns a multi-thread tokio runtime running the device
+  session: the tunnel, the screen media stream, the HEVC depacketizer + RTCP
+  loop, the HID surfaces, and the clipboard sync.
+- The session binds a localhost WebSocket (`ws://127.0.0.1:<free>/stream`) and
+  publishes its handles + the stream URL to the Tauri commands via `OnceLock`.
+- The frontend loads `ui/index.html`, calls `invoke('stream_url')` to get the WS
+  URL, decodes the HEVC stream with WebCodecs, and sends controls via
+  `invoke('control', { req })`.
 
 ```
-displayservice - RTP/HEVC -> depacketize -> ffmpeg -> PPM -> texture
-hid.universal / hid.indigo <- tap/drag/key/button <- egui input
+displayservice - RTP/HEVC -> depacketize -> WebSocket -> WebCodecs -> <canvas>
+hid.universal / hid.indigo <- tap/drag/key/button <- Tauri invoke('control')
+pasteboard <-> arboard (clipboard sync)
 ```
+
+Module map (under `src-tauri/src/`):
+
+- `lib.rs` — Tauri commands (`control`, `stream_url`, `meta`) + app bootstrap.
+- `web.rs` — the localhost WS video server, the device session, the HEVC
+  depacketizer, RTCP, and the media-stream setup.
+- `session.rs` — HID input dispatch + the clipboard sync task.
+- `protocol.rs` — shared input/orientation/clipboard types + coordinate helpers.
 
 ## License
 
