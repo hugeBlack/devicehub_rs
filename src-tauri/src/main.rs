@@ -1,6 +1,6 @@
-// Prevents an extra console window on Windows in release builds. In debug the
-// console stays so tracing output is visible.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Prevents an extra console window only for Windows release builds.
+// Other platforms ignore this Windows-only subsystem attribute.
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 fn main() {
     devicehub_lib::run()
